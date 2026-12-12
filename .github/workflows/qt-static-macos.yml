@@ -20,6 +20,8 @@ env:
   PREFIX: /Users/runner/qt-static/6.9.3
   MACOSX_DEPLOYMENT_TARGET: '14.0'
   JOBS: '4'
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPILERCHECK: content
 
 jobs:
   build:
@@ -35,7 +37,16 @@ jobs:
           fi
       - name: Tools
         timeout-minutes: 10
-        run: brew install ninja
+        run: |
+          brew install ninja ccache
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+      # Compiler cache across runs, saved even when a step fails, so a retry recompiles little.
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-qt-static-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-qt-static-macos-arm64-
       - name: Sources
         timeout-minutes: 15
         run: |
@@ -51,16 +62,31 @@ jobs:
           get "$QT/CVE-2025-12385-qtdeclarative-6.9-0002.diff" qml-2.diff bb44dd19410c2a6c5cbed70048991f08ceb9d14b9aa3693554db3547c6712a7e
           for f in qtbase qtdeclarative qt5compat qttools; do mkdir "$f" && tar xf "$f.tar.xz" -C "$f" --strip-components 1; done
           (cd qtdeclarative && patch -p1 < ../qml-1.diff && patch -p1 < ../qml-2.diff)
+      # qtbase takes most of the build; keep its install so a later step can be retried without it.
+      - name: Restore qtbase
+        id: qtbase
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.PREFIX }}
+          key: qtbase-6.9.3-macos-arm64-v1
       - name: qtbase
+        if: steps.qtbase.outputs.cache-hit != 'true'
         timeout-minutes: 120
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/b/qtbase" && cd "$RUNNER_TEMP/b/qtbase"
           "$RUNNER_TEMP/src/qtbase/configure" -prefix "$PREFIX" -release -static -accessibility \
             -qt-zlib -qt-libpng -no-cups -no-sql-sqlite -nomake examples -nomake tests -no-freetype \
-            -- -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64
+            -- -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build . --parallel "$JOBS"
           cmake --install .
+      - name: Keep qtbase
+        if: steps.qtbase.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PREFIX }}
+          key: qtbase-6.9.3-macos-arm64-v1
       - name: qtdeclarative, qt5compat and Linguist
         timeout-minutes: 150
         run: |
@@ -74,10 +100,17 @@ jobs:
                 -DFEATURE_qtdiag=OFF -DFEATURE_qtplugininfo=OFF -DFEATURE_qtattributionsscanner=OFF -DFEATURE_clang=OFF
                 -DFEATURE_distancefieldgenerator=OFF -DFEATURE_qev=OFF -DFEATURE_qtqdbus=OFF)
             fi
-            "$PREFIX/bin/qt-configure-module" "$RUNNER_TEMP/src/$m" -- -DCMAKE_OSX_ARCHITECTURES=arm64 "${extra[@]}"
+            "$PREFIX/bin/qt-configure-module" "$RUNNER_TEMP/src/$m" -- -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ${extra[@]+"${extra[@]}"}
             cmake --build . --parallel "$JOBS"
             cmake --install .
           done
+      - name: Keep compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-qt-static-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Check and pack
         timeout-minutes: 30
         run: |
