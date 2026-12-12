@@ -116,7 +116,10 @@ jobs:
           for t in $tools; do
             test -f "bin/$t" || { echo "missing bin/$t"; exit 1; }
             arch=$(lipo -archs "bin/$t"); echo "$t: $arch"; test "$arch" = arm64
-            if otool -L "bin/$t" | grep -E '\.framework|libQt|/opt/homebrew|/usr/local'; then echo "$t links a shared Qt or a Homebrew library"; exit 1; fi
+            # Only macOS's own libraries may be linked: no shared Qt, nothing from Homebrew.
+            if otool -L "bin/$t" | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
+              echo "$t links a library outside macOS"; exit 1
+            fi
           done
           mkdir -p "$RUNNER_TEMP/out/pkg/bin"
           for t in $tools; do cp "bin/$t" "$RUNNER_TEMP/out/pkg/bin/"; done
