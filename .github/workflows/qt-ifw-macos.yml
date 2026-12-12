@@ -1,104 +1,87 @@
-name: Qt Installer Framework for macOS arm64
+name: Qt Installer Framework 4.11.1 for macOS arm64
 
 # Qt's prebuilt Installer Framework 4.11.1 for macOS holds x86_64 binaries only, and the
 # EasyDiffraction installer must run natively on arm64. This builds the same release from Qt's
-# sources against a static Qt 6.9.3, the version Qt's own build uses.
+# sources against the static Qt published by qt-static-macos.yml, the Qt version Qt's own build
+# uses. It runs when that Qt's checksum is committed in pins/.
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [.github/workflows/qt-ifw-macos.yml]
+    paths: [pins/qt-static-6.9.3-macos-arm64.sha256]
 
 permissions:
   contents: write
 
+env:
+  QT_TAG: qt-static-6.9.3-macos-arm64
+  TAG: qt-ifw-4.11.1-macos-arm64
+  IFW: https://download.qt.io/official_releases/qt-installer-framework/4.11.1
+  PREFIX: /Users/runner/qt-static/6.9.3
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+  JOBS: '4'
+
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 300
-    env:
-      QT: https://download.qt.io/archive/qt/6.9
-      IFW: https://download.qt.io/official_releases/qt-installer-framework/4.11.1
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
-      JOBS: '4'
+    timeout-minutes: 90
     steps:
+      - uses: actions/checkout@v5
+      - name: Refuse to replace a published build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is already published; a new build needs a new tag"; exit 1
+          fi
       - name: Tools
         timeout-minutes: 10
-        run: brew install ninja p7zip
-      - name: Sources
+        run: brew install p7zip
+      - name: Static Qt
         timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
-          get() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | shasum -a 256 -c -; }
-          get "$QT/6.9.3/submodules/qtbase-everywhere-src-6.9.3.tar.xz" qtbase.tar.xz c5a1a2f660356ec081febfa782998ae5ddbc5925117e64f50e4be9cd45b8dc6e
-          get "$QT/6.9.3/submodules/qtdeclarative-everywhere-src-6.9.3.tar.xz" qtdeclarative.tar.xz 5a071b227229afbf5c976b7b59a0d850818d06ae861fcdf6d690351ca3f8a260
-          get "$QT/6.9.3/submodules/qt5compat-everywhere-src-6.9.3.tar.xz" qt5compat.tar.xz 091dac2124c2291c3566408720f89b1796cd458897c6acabd11f03976ad04461
-          get "$QT/6.9.3/submodules/qttools-everywhere-src-6.9.3.tar.xz" qttools.tar.xz 0cf7ab0e975fc57f5ce1375576a0a76e9ede25e6b01db3cf2339cd4d9750b4e9
-          get "$QT/CVE-2025-12385-qtdeclarative-6.9-0001.diff" qml-1.diff 3082a2cc3399b079f5c93e6b975c3258682e0656f69bd34f5243c6c5df6a394b
-          get "$QT/CVE-2025-12385-qtdeclarative-6.9-0002.diff" qml-2.diff bb44dd19410c2a6c5cbed70048991f08ceb9d14b9aa3693554db3547c6712a7e
-          get "$IFW/installer-framework-everywhere-src-4.11.1.tar.xz" ifw.tar.xz 3ccbb0bb2b81486109ac92d73329e3c3937311679d252f9700b77f9a0678d14f
-          for f in qtbase qtdeclarative qt5compat qttools ifw; do mkdir "$f" && tar xf "$f.tar.xz" -C "$f" --strip-components 1; done
-          (cd qtdeclarative && patch -p1 < ../qml-1.diff && patch -p1 < ../qml-2.diff)
-      - name: Static qtbase
-        timeout-minutes: 90
+          cd "$RUNNER_TEMP"
+          gh release download "$QT_TAG" -R "$GITHUB_REPOSITORY" -p "$QT_TAG.tar.xz"
+          echo "$(cat "$GITHUB_WORKSPACE/pins/$QT_TAG.sha256")  $QT_TAG.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$(dirname "$PREFIX")" && tar xJf "$QT_TAG.tar.xz" -C "$(dirname "$PREFIX")"
+          "$PREFIX/bin/qmake" -query QT_VERSION
+      - name: Source
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/b/qtbase" && cd "$RUNNER_TEMP/b/qtbase"
-          "$RUNNER_TEMP/src/qtbase/configure" -prefix "$RUNNER_TEMP/qt" -release -static -accessibility \
-            -qt-zlib -qt-libpng -no-cups -no-sql-sqlite -nomake examples -nomake tests \
-            -no-freetype -- -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64
-          cmake --build . --parallel "$JOBS"
-          cmake --install .
-      - name: Static qt5compat, qtdeclarative and Linguist
-        timeout-minutes: 120
-        run: |
-          set -euo pipefail
-          for m in qtdeclarative qt5compat qttools; do
-            mkdir -p "$RUNNER_TEMP/b/$m" && cd "$RUNNER_TEMP/b/$m"
-            extra=()
-            if [ "$m" = qtdeclarative ]; then extra=(-DFEATURE_qml_debug=OFF); fi
-            if [ "$m" = qttools ]; then
-              extra=(-DFEATURE_assistant=OFF -DFEATURE_designer=OFF -DFEATURE_pixeltool=OFF -DFEATURE_qdoc=OFF
-                -DFEATURE_qtdiag=OFF -DFEATURE_qtplugininfo=OFF -DFEATURE_qtattributionsscanner=OFF -DFEATURE_clang=OFF
-                -DFEATURE_distancefieldgenerator=OFF -DFEATURE_qev=OFF -DFEATURE_qtqdbus=OFF)
-            fi
-            "$RUNNER_TEMP/qt/bin/qt-configure-module" "$RUNNER_TEMP/src/$m" -- -DCMAKE_OSX_ARCHITECTURES=arm64 "${extra[@]}"
-            cmake --build . --parallel "$JOBS"
-            cmake --install .
-          done
-      - name: Installer Framework
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ifw.tar.xz "$IFW/installer-framework-everywhere-src-4.11.1.tar.xz"
+          echo "3ccbb0bb2b81486109ac92d73329e3c3937311679d252f9700b77f9a0678d14f  ifw.tar.xz" | shasum -a 256 -c -
+          mkdir ifw && tar xf ifw.tar.xz -C ifw --strip-components 1
+      - name: Build
         timeout-minutes: 60
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/b/ifw" && cd "$RUNNER_TEMP/b/ifw"
-          "$RUNNER_TEMP/qt/bin/qmake" -r "$RUNNER_TEMP/src/ifw/installerfw.pro" CONFIG+=release \
+          mkdir -p "$RUNNER_TEMP/b" && cd "$RUNNER_TEMP/b"
+          "$PREFIX/bin/qmake" -r "$RUNNER_TEMP/ifw/installerfw.pro" CONFIG+=release \
             QMAKE_APPLE_DEVICE_ARCHS=arm64 QMAKE_MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
           make -j"$JOBS"
       - name: Package like Qt's archive
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/b/ifw"
-          for t in installerbase binarycreator repogen archivegen devtool maintenanceToolUpdater; do
+          cd "$RUNNER_TEMP/b"
+          tools="installerbase binarycreator repogen archivegen devtool maintenanceToolUpdater"
+          for t in $tools; do
             test -f "bin/$t" || { echo "missing bin/$t"; exit 1; }
             arch=$(lipo -archs "bin/$t"); echo "$t: $arch"; test "$arch" = arm64
-            otool -L "bin/$t" | grep -E '\.framework|libQt' && { echo "$t links a shared Qt"; exit 1; } || true
+            if otool -L "bin/$t" | grep -E '\.framework|libQt'; then echo "$t links a shared Qt"; exit 1; fi
           done
           mkdir -p "$RUNNER_TEMP/out/pkg/bin"
-          cp bin/installerbase bin/binarycreator bin/repogen bin/archivegen bin/devtool bin/maintenanceToolUpdater "$RUNNER_TEMP/out/pkg/bin/"
-          cp "$RUNNER_TEMP/src/ifw/README" "$RUNNER_TEMP/out/pkg/"
-          cd "$RUNNER_TEMP/out/pkg" && 7z a -t7z -mx=9 ../4.11.1-ifw-mac-arm64.7z README bin >/dev/null
-          cd .. && shasum -a 256 4.11.1-ifw-mac-arm64.7z | tee 4.11.1-ifw-mac-arm64.7z.sha256
+          for t in $tools; do cp "bin/$t" "$RUNNER_TEMP/out/pkg/bin/"; done
+          cp "$RUNNER_TEMP/ifw/README" "$RUNNER_TEMP/out/pkg/"
+          cd "$RUNNER_TEMP/out/pkg" && 7z a -t7z -mx=9 "../$TAG.7z" README bin >/dev/null
+          cd .. && shasum -a 256 "$TAG.7z" | tee "$TAG.7z.sha256"
           ./pkg/bin/binarycreator --version || true
-      - uses: actions/upload-artifact@v5
-        with:
-          name: ifw-4.11.1-mac-arm64
-          path: |
-            ${{ runner.temp }}/out/4.11.1-ifw-mac-arm64.7z
-            ${{ runner.temp }}/out/4.11.1-ifw-mac-arm64.7z.sha256
-          retention-days: 90
       - name: Publish
         if: github.ref == 'refs/heads/main'
         env:
@@ -106,11 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/out"
-          tag=qt-ifw-4.11.1-macos-arm64
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$tag is already published; a new build needs a new tag"; exit 1
-          fi
-          sum=$(cut -d' ' -f1 4.11.1-ifw-mac-arm64.7z.sha256)
-          gh release create "$tag" -R "$GITHUB_REPOSITORY" --title "Qt Installer Framework 4.11.1 for macOS arm64" \
-            --notes "Built from Qt's 4.11.1 sources against a static Qt 6.9.3 by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. SHA-256 $sum." \
-            4.11.1-ifw-mac-arm64.7z 4.11.1-ifw-mac-arm64.7z.sha256
+          sum=$(cut -d' ' -f1 "$TAG.7z.sha256")
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Qt Installer Framework 4.11.1 for macOS arm64" \
+            --notes "Built from Qt's 4.11.1 sources against $QT_TAG by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. SHA-256 $sum." \
+            "$TAG.7z" "$TAG.7z.sha256"

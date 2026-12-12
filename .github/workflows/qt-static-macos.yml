@@ -1,0 +1,113 @@
+name: Static Qt 6.9.3 for macOS arm64
+
+# A static Qt for building tools that must ship as single executables, such as Qt Installer
+# Framework. It is slow to build and changes only with a new Qt release or patch, so it is built
+# once, published as a release, and reused by the tool workflows.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/qt-static-macos.yml]
+
+permissions:
+  contents: write
+
+env:
+  QT: https://download.qt.io/archive/qt/6.9
+  TAG: qt-static-6.9.3-macos-arm64
+  # Tool workflows unpack the archive at this same path, so nothing in the install needs relocating.
+  PREFIX: /Users/runner/qt-static/6.9.3
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+  JOBS: '4'
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - name: Refuse to replace a published build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is already published; a new build needs a new tag"; exit 1
+          fi
+      - name: Tools
+        timeout-minutes: 10
+        run: brew install ninja
+      - name: Sources
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          get() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | shasum -a 256 -c -; }
+          get "$QT/6.9.3/submodules/qtbase-everywhere-src-6.9.3.tar.xz" qtbase.tar.xz c5a1a2f660356ec081febfa782998ae5ddbc5925117e64f50e4be9cd45b8dc6e
+          get "$QT/6.9.3/submodules/qtdeclarative-everywhere-src-6.9.3.tar.xz" qtdeclarative.tar.xz 5a071b227229afbf5c976b7b59a0d850818d06ae861fcdf6d690351ca3f8a260
+          get "$QT/6.9.3/submodules/qt5compat-everywhere-src-6.9.3.tar.xz" qt5compat.tar.xz 091dac2124c2291c3566408720f89b1796cd458897c6acabd11f03976ad04461
+          get "$QT/6.9.3/submodules/qttools-everywhere-src-6.9.3.tar.xz" qttools.tar.xz 0cf7ab0e975fc57f5ce1375576a0a76e9ede25e6b01db3cf2339cd4d9750b4e9
+          # Security fixes published after 6.9.3; the qtbase one of the same series is already in 6.9.3.
+          get "$QT/CVE-2025-12385-qtdeclarative-6.9-0001.diff" qml-1.diff 3082a2cc3399b079f5c93e6b975c3258682e0656f69bd34f5243c6c5df6a394b
+          get "$QT/CVE-2025-12385-qtdeclarative-6.9-0002.diff" qml-2.diff bb44dd19410c2a6c5cbed70048991f08ceb9d14b9aa3693554db3547c6712a7e
+          for f in qtbase qtdeclarative qt5compat qttools; do mkdir "$f" && tar xf "$f.tar.xz" -C "$f" --strip-components 1; done
+          (cd qtdeclarative && patch -p1 < ../qml-1.diff && patch -p1 < ../qml-2.diff)
+      - name: qtbase
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/b/qtbase" && cd "$RUNNER_TEMP/b/qtbase"
+          "$RUNNER_TEMP/src/qtbase/configure" -prefix "$PREFIX" -release -static -accessibility \
+            -qt-zlib -qt-libpng -no-cups -no-sql-sqlite -nomake examples -nomake tests -no-freetype \
+            -- -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build . --parallel "$JOBS"
+          cmake --install .
+      - name: qtdeclarative, qt5compat and Linguist
+        timeout-minutes: 150
+        run: |
+          set -euo pipefail
+          for m in qtdeclarative qt5compat qttools; do
+            mkdir -p "$RUNNER_TEMP/b/$m" && cd "$RUNNER_TEMP/b/$m"
+            extra=()
+            if [ "$m" = qtdeclarative ]; then extra=(-DFEATURE_qml_debug=OFF); fi
+            if [ "$m" = qttools ]; then
+              extra=(-DFEATURE_assistant=OFF -DFEATURE_designer=OFF -DFEATURE_pixeltool=OFF -DFEATURE_qdoc=OFF
+                -DFEATURE_qtdiag=OFF -DFEATURE_qtplugininfo=OFF -DFEATURE_qtattributionsscanner=OFF -DFEATURE_clang=OFF
+                -DFEATURE_distancefieldgenerator=OFF -DFEATURE_qev=OFF -DFEATURE_qtqdbus=OFF)
+            fi
+            "$PREFIX/bin/qt-configure-module" "$RUNNER_TEMP/src/$m" -- -DCMAKE_OSX_ARCHITECTURES=arm64 "${extra[@]}"
+            cmake --build . --parallel "$JOBS"
+            cmake --install .
+          done
+      - name: Check and pack
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          for m in Core Qml Core5Compat; do
+            a="$PREFIX/lib/libQt6$m.a"
+            [ -f "$a" ] || a="$PREFIX/lib/Qt$m.framework/Qt$m"
+            [ -f "$a" ] || { echo "no Qt$m library in $PREFIX/lib"; ls "$PREFIX/lib" | head -40; exit 1; }
+            echo "Qt$m: $(lipo -archs "$a")"; test "$(lipo -archs "$a")" = arm64
+          done
+          test -x "$PREFIX/bin/qmake" && test -x "$PREFIX/bin/lrelease"
+          {
+            echo "Static Qt 6.9.3 for macOS arm64, prefix $PREFIX, deployment target $MACOSX_DEPLOYMENT_TARGET"
+            echo "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID from commit $GITHUB_SHA"
+            echo "Sources and patches (SHA-256):"
+            (cd "$RUNNER_TEMP/src" && shasum -a 256 *.tar.xz *.diff)
+          } > "$PREFIX/BUILD-MANIFEST.txt"
+          mkdir -p "$RUNNER_TEMP/out" && cd "$(dirname "$PREFIX")"
+          tar -cf - "$(basename "$PREFIX")" | xz -T0 -6 > "$RUNNER_TEMP/out/$TAG.tar.xz"
+          cd "$RUNNER_TEMP/out" && shasum -a 256 "$TAG.tar.xz" | tee "$TAG.tar.xz.sha256"
+          ls -l "$TAG.tar.xz"
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          cp "$PREFIX/BUILD-MANIFEST.txt" .
+          sum=$(cut -d' ' -f1 "$TAG.tar.xz.sha256")
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Static Qt 6.9.3 for macOS arm64" \
+            --notes "Built by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Unpack at $(dirname "$PREFIX"). SHA-256 $sum. Sources and patches are listed in BUILD-MANIFEST.txt." \
+            "$TAG.tar.xz" "$TAG.tar.xz.sha256" BUILD-MANIFEST.txt
