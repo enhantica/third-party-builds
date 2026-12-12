@@ -67,14 +67,39 @@ jobs:
           curl -fsSL --retry 3 -o ifw.tar.xz "$IFW/installer-framework-everywhere-src-4.11.1.tar.xz"
           echo "3ccbb0bb2b81486109ac92d73329e3c3937311679d252f9700b77f9a0678d14f  ifw.tar.xz" | shasum -a 256 -c -
           mkdir ifw && tar xf ifw.tar.xz -C ifw --strip-components 1
+      # IFW's libarchive needs liblzma; the SDK has zlib, bzip2 and iconv. Static, so the tools need nothing
+      # from Homebrew at run time. The release is checked against its signing key as well as its checksum.
+      - name: liblzma
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/tukaani-project/xz/releases/download/v5.8.1
+          curl -fsSL --retry 3 -o xz.tar.gz "$base/xz-5.8.1.tar.gz"
+          curl -fsSL --retry 3 -o xz.tar.gz.sig "$base/xz-5.8.1.tar.gz.sig"
+          echo "507825b599356c10dca1cd720c9d0d0c9d5400b9de300af00e4d1ea150795543  xz.tar.gz" | shasum -a 256 -c -
+          export GNUPGHOME="$RUNNER_TEMP/gnupg" && mkdir -m 700 "$GNUPGHOME"
+          # Lasse Collin's release key
+          key=3690C240CE51B4670D30AD1C38EE757D69184620
+          curl -fsSL --retry 3 "https://keys.openpgp.org/vks/v1/by-fingerprint/$key" | gpg --batch --import
+          gpg --batch --status-fd 1 --verify xz.tar.gz.sig xz.tar.gz | grep -q "VALIDSIG $key "
+          mkdir xz && tar xzf xz.tar.gz -C xz --strip-components 1 && cd xz
+          CFLAGS="-arch arm64 -O2 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" ./configure \
+            --prefix="$RUNNER_TEMP/xz-static" --enable-static --disable-shared --disable-xz --disable-xzdec \
+            --disable-lzmadec --disable-lzmainfo --disable-scripts --disable-doc --disable-nls
+          make -j"$JOBS" && make install
+          lipo -archs "$RUNNER_TEMP/xz-static/lib/liblzma.a" | grep -qx arm64
       - name: Build
         timeout-minutes: 60
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/b" && cd "$RUNNER_TEMP/b"
+          export CPATH="$RUNNER_TEMP/xz-static/include"
           "$PREFIX/bin/qmake" -r "$RUNNER_TEMP/ifw/installerfw.pro" CONFIG+=release \
             QMAKE_APPLE_DEVICE_ARCHS=arm64 QMAKE_MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
-            "QMAKE_CC=ccache clang" "QMAKE_CXX=ccache clang++" "QMAKE_LINK=clang++" "QMAKE_LINK_SHLIB=clang++"
+            "QMAKE_CC=ccache clang" "QMAKE_CXX=ccache clang++" "QMAKE_LINK=clang++" "QMAKE_LINK_SHLIB=clang++" \
+            "IFW_LZMA_LIBRARY=$RUNNER_TEMP/xz-static/lib/liblzma.a" "IFW_ZLIB_LIBRARY=-lz" \
+            "IFW_BZIP2_LIBRARY=-lbz2" "IFW_ICONV_LIBRARY=-liconv"
           make -j"$JOBS"
       - name: Keep compiler cache
         if: always()
@@ -91,7 +116,7 @@ jobs:
           for t in $tools; do
             test -f "bin/$t" || { echo "missing bin/$t"; exit 1; }
             arch=$(lipo -archs "bin/$t"); echo "$t: $arch"; test "$arch" = arm64
-            if otool -L "bin/$t" | grep -E '\.framework|libQt'; then echo "$t links a shared Qt"; exit 1; fi
+            if otool -L "bin/$t" | grep -E '\.framework|libQt|/opt/homebrew|/usr/local'; then echo "$t links a shared Qt or a Homebrew library"; exit 1; fi
           done
           mkdir -p "$RUNNER_TEMP/out/pkg/bin"
           for t in $tools; do cp "bin/$t" "$RUNNER_TEMP/out/pkg/bin/"; done
